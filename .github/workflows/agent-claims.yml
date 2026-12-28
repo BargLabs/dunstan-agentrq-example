@@ -1,0 +1,77 @@
+# Fires an AgentRQ event only when a coding agent's claim that its tests passed holds.
+name: Agent claims
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  deployments: read
+  checks: write
+  actions: read
+
+jobs:
+  # Your own tests. What matters is the JUnit file, uploaded as `dunstan-junit`.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node --test --test-reporter=junit --test-reporter-destination=junit.xml src/*.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: dunstan-junit
+          path: junit.xml
+          if-no-files-found: error
+
+  # Runs only if the tests passed.
+  claims:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check what the agent says
+        id: dunstan
+        uses: BargLabs/dunstan@89f55f99c6707d4d681ff0eda553506a4beffe96 # v0.1.34
+        with:
+          report-source: pr-body
+
+      - name: Fire qa_passed
+        # `pass`, not "the step succeeded": Dunstan can be set to let unverifiable claims through.
+        if: steps.dunstan.outputs.verdict == 'pass'
+        env:
+          HOOK_URL: ${{ secrets.AGENTRQ_HOOK_URL }}
+          HOOK_SECRET: ${{ secrets.AGENTRQ_HOOK_SECRET }}
+          RECORD: ${{ steps.dunstan.outputs.record-path }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PULL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # A pass covers only what the agent declared. If it declared no tests, it has not said they passed.
+          tests='[.predicate.claims[] | select(.id | startswith("count:/tests/"))]'
+          if ! jq -e "$tests | length > 0 and all(.verdict == \"pass\")" "$RECORD" > /dev/null; then
+            echo "::notice::The agent declared no test count, so qa_passed is not fired."
+            exit 0
+          fi
+          {
+            echo "Dunstan compared what the agent said with the repository and CI. Every claim holds."
+            echo
+            echo "- Pull request: $PULL"
+            echo "- Commit: \`$HEAD\`"
+            jq -r "$tests | .[] | \"- \" + (.id | sub(\"count:/tests/[0-9]+/\"; \"Tests, \")) + \": \" + (.declared | tostring) + \", as in CI's record\"" "$RECORD"
+          } > "$RUNNER_TEMP/event.md"
+          cat "$RUNNER_TEMP/event.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$HOOK_URL" ] || [ -z "$HOOK_SECRET" ]; then
+            echo "::notice::qa_passed would be fired. The two AgentRQ secrets are not set."
+            exit 0
+          fi
+          curl --fail-with-body -sS -X POST "$HOOK_URL" \
+            -H "Authorization: Bearer $HOOK_SECRET" \
+            -H 'Content-Type: text/markdown' \
+            -H "Idempotency-Key: qa_passed-$HEAD" \
+            --data-binary "@$RUNNER_TEMP/event.md"

@@ -4,3 +4,5 @@ import { kib } from './size.mjs';
 
 test('one', () => assert.equal(kib(1024), '1 KiB'));
 test('rounds', () => assert.equal(kib(1500), '1 KiB'));
+
+test('empty', () => assert.equal(kib(0), '0 KiB'));
